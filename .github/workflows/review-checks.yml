@@ -1,0 +1,82 @@
+name: Review checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      inline:
+        description: Build the standalone HTML with embedded assets
+        type: boolean
+        default: false
+      chromium:
+        description: Run the full review.12 Chromium acceptance suite
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Rules and strict build
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 25 || 10 }}
+    env:
+      SLIM: '0'
+    steps:
+      - name: Check out source and runtime assets
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            dev
+            assets
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Run review.12 and existing regression tests
+        run: |
+          node --test \
+            dev/replay-profile.test.cjs \
+            dev/replay-rules.test.cjs \
+            dev/gear-visuals.test.cjs \
+            dev/replay-integration.test.cjs \
+            dev/engine.test.cjs \
+            dev/profession-gear-story.test.cjs \
+            dev/review10-lifecycle.test.cjs \
+            dev/sprite-frames.test.cjs
+
+      - name: Build directory HTML in strict mode
+        id: directory
+        run: node dev/build.cjs --strict --output "$RUNNER_TEMP/review-checks/index.html"
+
+      - name: Build standalone HTML in strict mode
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.inline }}
+        timeout-minutes: 5
+        run: node dev/build.cjs --strict --inline --output "$RUNNER_TEMP/review-checks/baiyao-standalone.html"
+
+      - name: Run review.12 Chromium acceptance
+        if: ${{ !cancelled() && steps.directory.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.chromium }}
+        timeout-minutes: 15
+        run: |
+          playwright_dir="$RUNNER_TEMP/review-checks/playwright"
+          npm install --prefix "$playwright_dir" --no-save --no-package-lock --no-audit --no-fund playwright@1.65.0
+          export NODE_PATH="$playwright_dir/node_modules"
+          node "$NODE_PATH/playwright/cli.js" install --with-deps --no-shell chromium
+          CHROMIUM_PATH="$(node -p "require('playwright').chromium.executablePath()")"
+          test -x "$CHROMIUM_PATH"
+          export CHROMIUM_PATH
+          export REPLAY_QA_ENTRY="$RUNNER_TEMP/review-checks/index.html"
+          export REPLAY_QA_OUT="$RUNNER_TEMP/review-checks/chromium"
+          node dev/replay-browser.test.cjs
